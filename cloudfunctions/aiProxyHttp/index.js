@@ -37,9 +37,12 @@ const USER_TEXT_GROUPS = [GROWTH_GROUP, PLAN_GROUP];
 const USER_IMAGE_GROUPS = [GROWTH_GROUP, PLAN_GROUP];
 const ADMIN_TEXT_GROUPS = [TEXT_GROUP];
 const ADMIN_IMAGE_GROUPS = [IMAGE_GROUP];
-const MAX_PROMPT_LENGTH = 4000;
-const MAX_TOOL_RESULT_LENGTH = 20000;
-const MAX_MESSAGES = 60;
+// 上下文预算：模型上下文 1M token（deepseek-v4.1-flash），按字符保守取 80 万（给 tools 与输出留余量）；
+// 旧值（单条 4000 字符、最多 60 条、只取前 N 条）会把长会话的系统提示和最新消息截掉 → 模型看起来「不分上下文」
+const MAX_TOTAL_CHARS = 800000;
+const MAX_PROMPT_LENGTH = MAX_TOTAL_CHARS;     // 单条消息不再单独截断，只受总预算约束（1M 上下文够用）
+const MAX_TOOL_RESULT_LENGTH = MAX_TOTAL_CHARS;
+const MAX_MESSAGES = 300;
 // 生图耗时约 15s+；SDK 默认请求超时 15s（会直接报 request timeout），这里调大到 180s（云函数超时 300s）
 const REQUEST_TIMEOUT_MS = 180000;
 const MODEL_CATALOG = [
@@ -171,19 +174,21 @@ function textOf(content) {
 }
 
 // 规范化消息：保留 system / user / assistant，
-// 以及 tool calling 需要的 assistant.tool_calls 与 role=tool（tool_call_id + 结果）
+// 以及 tool calling 需要的 assistant.tool_calls 与 role=tool（tool_call_id + 结果）；
+// OpenAI 新客户端可能用 role=developer 表示系统指令，这里统一映射为 system
 function normalizeMessages(body) {
   var messages = Array.isArray(body.messages) ? body.messages : [];
   if (!messages.length && body.prompt) {
     messages = [{ role: 'user', content: String(body.prompt) }];
   }
-  var out = [];
-  for (var i = 0; i < messages.length && out.length < MAX_MESSAGES; i++) {
+  var all = [];
+  for (var i = 0; i < messages.length; i++) {
     var m = messages[i];
     if (!m || !m.role) continue;
+    var role = m.role === 'developer' ? 'system' : m.role;
 
-    if (m.role === 'tool') {
-      out.push({
+    if (role === 'tool') {
+      all.push({
         role: 'tool',
         tool_call_id: String(m.tool_call_id || ''),
         content: textOf(m.content).slice(0, MAX_TOOL_RESULT_LENGTH)
@@ -191,8 +196,8 @@ function normalizeMessages(body) {
       continue;
     }
 
-    if (m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) {
-      out.push({
+    if (role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) {
+      all.push({
         role: 'assistant',
         content: textOf(m.content).slice(0, MAX_PROMPT_LENGTH),
         tool_calls: m.tool_calls.map(function (tc) {
@@ -210,12 +215,45 @@ function normalizeMessages(body) {
       continue;
     }
 
-    if (m.role !== 'user' && m.role !== 'assistant' && m.role !== 'system') continue;
+    if (role !== 'user' && role !== 'assistant' && role !== 'system') continue;
     var content = textOf(m.content);
     if (!content) continue;
-    out.push({ role: m.role, content: content.slice(0, MAX_PROMPT_LENGTH) });
+    all.push({ role: role, content: content.slice(0, MAX_PROMPT_LENGTH) });
   }
-  return out;
+
+  // 组装顺序：system 全部保留 → 首条 user（通常是任务/规则）→ 其余消息从最新往回装到字符预算。
+  // 不能只取前 N 条：长会话（agent / tool 循环）会把最新的问题与工具结果丢掉，模型就「不分上下文」
+  var sysMsgs = [];
+  var firstUser = null;
+  var rest = [];
+  for (var k = 0; k < all.length; k++) {
+    var item = all[k];
+    if (item.role === 'system') { sysMsgs.push(item); continue; }
+    if (!firstUser && item.role === 'user') { firstUser = item; continue; }
+    rest.push(item);
+  }
+  function sizeOf(x) {
+    var n = x && x.content ? x.content.length : 0;
+    if (x && x.tool_calls) n += JSON.stringify(x.tool_calls).length;
+    return n;
+  }
+  var used = 0;
+  for (var s = 0; s < sysMsgs.length; s++) used += sizeOf(sysMsgs[s]);
+  if (firstUser) used += sizeOf(firstUser);
+  var picked = [];
+  var limit = Math.max(0, MAX_MESSAGES - sysMsgs.length - (firstUser ? 1 : 0));
+  for (var j = rest.length - 1; j >= 0 && picked.length < limit; j--) {
+    var c = sizeOf(rest[j]);
+    // 预算不够就停；但至少要带上最新的一条（picked 为空时仍放行）
+    if (picked.length && used + c > MAX_TOTAL_CHARS) break;
+    picked.unshift(rest[j]);
+    used += c;
+  }
+  // 预算截断可能落在工具结果中间：去掉开头没有对应 assistant.tool_calls 的孤立 tool 消息
+  while (picked.length && picked[0].role === 'tool') picked.shift();
+  var out = sysMsgs;
+  if (firstUser) out.push(firstUser);
+  return out.concat(picked);
 }
 
 function planModelOf(requested) {
