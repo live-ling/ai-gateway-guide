@@ -37,13 +37,22 @@ const USER_TEXT_GROUPS = [GROWTH_GROUP, PLAN_GROUP];
 const USER_IMAGE_GROUPS = [GROWTH_GROUP, PLAN_GROUP];
 const ADMIN_TEXT_GROUPS = [TEXT_GROUP];
 const ADMIN_IMAGE_GROUPS = [IMAGE_GROUP];
-// 上下文预算：模型上下文 1M token（deepseek-v4.1-flash），按字符保守取 80 万（给 tools 与输出留余量）；
-// 旧值（单条 4000 字符、最多 60 条、只取前 N 条）会把长会话的系统提示和最新消息截掉 → 模型看起来「不分上下文」
-const MAX_TOTAL_CHARS = 800000;
-const MAX_PROMPT_LENGTH = MAX_TOTAL_CHARS;     // 单条消息不再单独截断，只受总预算约束（1M 上下文够用）
+// 上下文预算（单人自用拉满）：模型是 1M token 上下文（deepseek-v4.1-flash）。
+// 标定：中文 ≈1 token/字，英文/代码 ≈0.2–0.3 token/字符；按估算 token 给 90 万预算（给 tools 和输出留余量）。
+// 另设 450 万字符硬上限 + 网关请求体 6MB 上限（实测 6MB 可过、8MB 被 406 拒）。
+const MAX_INPUT_TOKENS = 900000;
+const MAX_TOTAL_CHARS = 4500000;
+const MAX_PROMPT_LENGTH = MAX_TOTAL_CHARS;     // 单条消息不再单独截断，只受总预算约束
 const MAX_TOOL_RESULT_LENGTH = MAX_TOTAL_CHARS;
-const MAX_MESSAGES = 300;
-// 生图耗时约 15s+；SDK 默认请求超时 15s（会直接报 request timeout），这里调大到 180s（云函数超时 300s）
+const MAX_MESSAGES = 1000;
+
+// 粗略 token 估算：CJK 按 1 token/字，其它按 0.3 token/字符（实测中文 1.0、英文 0.2、代码 0.27）
+function estimateTokens(text) {
+  var s = String(text || '');
+  var cjk = (s.match(/[\u3400-\u9fff\uf900-\ufaff\u3000-\u303f\uff00-\uffef]/g) || []).length;
+  return Math.ceil(cjk + (s.length - cjk) * 0.3);
+}
+// 生图耗时约 15s+；SDK 默认请求超时 15s（会直接报 request timeout），这里调大到 180s（云函数超时 900s）
 const REQUEST_TIMEOUT_MS = 180000;
 const MODEL_CATALOG = [
   { id: 'deepseek-v4.1-flash', owned_by: 'deepseek' },
@@ -221,7 +230,7 @@ function normalizeMessages(body) {
     all.push({ role: role, content: content.slice(0, MAX_PROMPT_LENGTH) });
   }
 
-  // 组装顺序：system 全部保留 → 首条 user（通常是任务/规则）→ 其余消息从最新往回装到字符预算。
+  // 组装顺序：system 全部保留 → 首条 user（通常是任务/规则）→ 其余消息从最新往回装到 token/字符预算。
   // 不能只取前 N 条：长会话（agent / tool 循环）会把最新的问题与工具结果丢掉，模型就「不分上下文」
   var sysMsgs = [];
   var firstUser = null;
@@ -232,22 +241,36 @@ function normalizeMessages(body) {
     if (!firstUser && item.role === 'user') { firstUser = item; continue; }
     rest.push(item);
   }
-  function sizeOf(x) {
+  function tokenOf(x) {
+    var n = estimateTokens(x && x.content ? x.content : '');
+    if (x && x.tool_calls) n += estimateTokens(JSON.stringify(x.tool_calls));
+    return n;
+  }
+  function charOf(x) {
     var n = x && x.content ? x.content.length : 0;
     if (x && x.tool_calls) n += JSON.stringify(x.tool_calls).length;
     return n;
   }
-  var used = 0;
-  for (var s = 0; s < sysMsgs.length; s++) used += sizeOf(sysMsgs[s]);
-  if (firstUser) used += sizeOf(firstUser);
+  // tools 定义本身也占上下文，先从 token 预算里扣掉
+  var toolsTokens = 0;
+  if (Array.isArray(body.tools) && body.tools.length) {
+    try { toolsTokens = estimateTokens(JSON.stringify(body.tools)); } catch (err) { toolsTokens = 0; }
+  }
+  var tokenBudget = Math.max(10000, MAX_INPUT_TOKENS - toolsTokens);
+  var usedTok = 0;
+  var usedChars = 0;
+  for (var s = 0; s < sysMsgs.length; s++) { usedTok += tokenOf(sysMsgs[s]); usedChars += charOf(sysMsgs[s]); }
+  if (firstUser) { usedTok += tokenOf(firstUser); usedChars += charOf(firstUser); }
   var picked = [];
   var limit = Math.max(0, MAX_MESSAGES - sysMsgs.length - (firstUser ? 1 : 0));
   for (var j = rest.length - 1; j >= 0 && picked.length < limit; j--) {
-    var c = sizeOf(rest[j]);
+    var tk = tokenOf(rest[j]);
+    var ch = charOf(rest[j]);
     // 预算不够就停；但至少要带上最新的一条（picked 为空时仍放行）
-    if (picked.length && used + c > MAX_TOTAL_CHARS) break;
+    if (picked.length && (usedTok + tk > tokenBudget || usedChars + ch > MAX_TOTAL_CHARS)) break;
     picked.unshift(rest[j]);
-    used += c;
+    usedTok += tk;
+    usedChars += ch;
   }
   // 预算截断可能落在工具结果中间：去掉开头没有对应 assistant.tool_calls 的孤立 tool 消息
   while (picked.length && picked[0].role === 'tool') picked.shift();
