@@ -37,10 +37,10 @@ const USER_TEXT_GROUPS = [GROWTH_GROUP, PLAN_GROUP];
 const USER_IMAGE_GROUPS = [GROWTH_GROUP, PLAN_GROUP];
 const ADMIN_TEXT_GROUPS = [TEXT_GROUP];
 const ADMIN_IMAGE_GROUPS = [IMAGE_GROUP];
-// 上下文预算（单人自用拉满）：模型是 1M token 上下文（deepseek-v4.1-flash）。
-// 标定：中文 ≈1 token/字，英文/代码 ≈0.2–0.3 token/字符；按估算 token 给 90 万预算（给 tools 和输出留余量）。
+// 上下文预算（残血稳妥档）：模型是 1M token 上下文（deepseek-v4.1-flash），输入预算取 512K token，留近一半给输出。
+// 标定：中文 ≈1 token/字，英文/代码 ≈0.2–0.3 token/字符；tools 的 token 先从预算里扣。
 // 另设 450 万字符硬上限 + 网关请求体 6MB 上限（实测 6MB 可过、8MB 被 406 拒）。
-const MAX_INPUT_TOKENS = 900000;
+const MAX_INPUT_TOKENS = 512000;
 const MAX_TOTAL_CHARS = 4500000;
 const MAX_PROMPT_LENGTH = MAX_TOTAL_CHARS;     // 单条消息不再单独截断，只受总预算约束
 const MAX_TOOL_RESULT_LENGTH = MAX_TOTAL_CHARS;
