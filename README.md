@@ -341,7 +341,7 @@ exports.main = async function (event, context) {
 - `assistant.tool_calls` 保留：`[{ id, type:'function', function:{ name, arguments } }]`
 - `role:'tool'` 保留：`{ role:'tool', tool_call_id, content }`（受总预算约束，单条不另截断）
 - content 可为字符串或 `[{type:'text',text}]` 数组（拼接）；不再按单条字符截断
-- **上下文取舍**：system 全部保留 + 首条 user 保留 + 其余消息从最新往回装，按估算 token 预算 `MAX_INPUT_TOKENS = 900000`（先扣掉 tools 定义的 token）、字符硬上限 `MAX_TOTAL_CHARS = 4500000`、最多 1000 条；开头孤立的 tool 消息丢掉（预算截断落在工具循环中间时）
+- **上下文取舍**：system 全部保留 + 首条 user 保留 + 其余消息从最新往回装，按估算 token 预算 `MAX_INPUT_TOKENS = 512000`（残血稳妥档；先扣掉 tools 定义的 token）、字符硬上限 `MAX_TOTAL_CHARS = 4500000`、最多 1000 条；开头孤立的 tool 消息丢掉（预算截断落在工具循环中间时）
 - token 估算是粗略值：CJK 1 token/字、其它 0.3 token/字符（实测中文 1.0、英文 0.2、代码 0.27；模型 1M token 上下文 = DeepSeek-V4.1-Flash-1214，留 10% 给输出）；网关请求体上限实测 6MB 可过、8MB 被 406 拒
 - 其它角色丢弃
 - **不要只取前 N 条**：长 agent 会话（262 条消息很常见）这样会把最新的问题和系统提示截掉，表现就是模型「不分上下文」
@@ -591,8 +591,8 @@ z.close()
 17. **SSE 一定要关中间层缓冲**：响应头带 `X-Accel-Buffering: no`（本文代码已带）、`Cache-Control: no-cache`；前面若有 Nginx，再加 `proxy_buffering off; proxy_cache off; gzip off; proxy_http_version 1.1`。否则 tool calling 的 `delta.tool_calls.arguments` 增量会被攒成一坨、一次性吐出来，流式就白做了。
 18. **`usage` 要透传**：非流式响应带 `usage`；SSE 要在最后一个 chunk 里带 `usage`（本文代码在 `finish_reason` 那一帧带上，再发 `[DONE]`）。客户端统计全是 0 时，先查网关/中转有没有把 `usage` 字段原样透传（部分客户端还要 `stream_options: {"include_usage": true}` 才显示）。
 19. **生图（`hy-image-v3.5-preview`）三件事**：① SDK 默认请求超时 15s，而生图要 15–20s → `tcb.init` 要设 `timeout`（本文代码 `REQUEST_TIMEOUT_MS = 180000`），否则大量 `request timeout`；② 返回图片 URL 在 `choices[0].delta.image.url`（有效期 12 小时），不是 `data[0].url`（`data[0].url` 是旧结构，代码里两种都兼容）；③ 这个模型有 RPM 限流，短时间连续请求会秒回 429（`429001: The request exceeds the rate limit on dimension: rpm`）；连续触发后冷却不止 1 分钟（实测等 2–3 分钟才恢复），客户端适合串行 + 退避重试（网关已把 429 翻成中文提示）。修复后实测成功约 10 秒，返回 COS 直链（有效期 12 小时）。
-20. **长会话别把最新消息截掉**：`messages` 可能到 200+ 条（agent 的 tool 循环：118 条 assistant + 141 条 tool）。只保留前 60 条 + 单条 4000 字符，会让模型只看到开场、看不到最新的提问和工具结果，现象就是「不分上下文」。正确做法：system + 首条 user 必留，其余从最新往回按字符预算装（本文代码按 token 预算 90 万 / 字符硬上限 450 万 / 1000 条，单条不另截断），`developer` 角色当 `system` 处理。
-21. **单人自用拉满的参数**：上下文按 token 估（中文 ≈1 token/字，英文/代码 ≈0.2–0.3 token/字符），预算 90 万 token、字符硬上限 450 万、1000 条，tools 的 token 先从预算里扣；函数超时从 300s 提到 900s（SCF 上限，1800 会被 `LimitExceeded.Timeout` 拒）；请求体实测 6MB 能过、8MB 被 HTTP 406 拒；实测 85 万中文字符（`prompt_tokens: 850034`）15.5 秒返回 200。
+20. **长会话别把最新消息截掉**：`messages` 可能到 200+ 条（agent 的 tool 循环：118 条 assistant + 141 条 tool）。只保留前 60 条 + 单条 4000 字符，会让模型只看到开场、看不到最新的提问和工具结果，现象就是「不分上下文」。正确做法：system + 首条 user 必留，其余从最新往回按字符预算装（本文代码按 token 预算 51.2 万 / 字符硬上限 450 万 / 1000 条，单条不另截断），`developer` 角色当 `system` 处理。
+21. **上下文预算怎么定（单人自用实测）**：按 token 估（中文 ≈1 token/字，英文/代码 ≈0.2–0.3 token/字符），代码里预算 `MAX_INPUT_TOKENS = 512000`（残血稳妥档，留近一半给输出）、字符硬上限 450 万、1000 条，tools 的 token 先从预算里扣；函数超时 900s 是 SCF 上限（1800 会被 `LimitExceeded.Timeout` 拒）；请求体实测 6MB 能过、8MB 被 HTTP 406 拒。实测：85 万 token 一次 15.5s；512K token 连续两次 10.4s / 51.7s（`prompt_tokens: 512034`）；600K token 输入被裁到 510674 且首条任务保留、回答正确。
 
 ---
 
