@@ -337,11 +337,13 @@ exports.main = async function (event, context) {
 
 **消息规范化（含 tool）**
 
-- 保留 `system` / `user` / `assistant`
+- 保留 `system` / `user` / `assistant`；`role:'developer'` 映射为 `system`（OpenAI 新客户端）
 - `assistant.tool_calls` 保留：`[{ id, type:'function', function:{ name, arguments } }]`
-- `role:'tool'` 保留：`{ role:'tool', tool_call_id, content }`（content 上限 20000 字符）
-- content 可为字符串或 `[{type:'text',text}]` 数组（拼接）；每条上限 4000 字符；最多 60 条
+- `role:'tool'` 保留：`{ role:'tool', tool_call_id, content }`（受总预算约束，单条不另截断）
+- content 可为字符串或 `[{type:'text',text}]` 数组（拼接）；不再按单条 4000 字符截断（单条上限 = 总预算 80 万字符）
+- **上下文取舍**：system 全部保留 + 首条 user 保留 + 其余消息从最新往回装，直到 `MAX_TOTAL_CHARS = 800000` 字符或 300 条；开头孤立的 tool 消息丢掉（预算截断落在工具循环中间时）。模型本身是 1M token 上下文（`deepseek-v4.1-flash` = DeepSeek-V4.1-Flash-1214），80 万字符是保守值（给 tools 与输出留余量）
 - 其它角色丢弃
+- **不要只取前 N 条**：长 agent 会话（262 条消息很常见）这样会把最新的问题和系统提示截掉，表现就是模型「不分上下文」
 
 **调用 SDK（关键）**
 
@@ -588,6 +590,7 @@ z.close()
 17. **SSE 一定要关中间层缓冲**：响应头带 `X-Accel-Buffering: no`（本文代码已带）、`Cache-Control: no-cache`；前面若有 Nginx，再加 `proxy_buffering off; proxy_cache off; gzip off; proxy_http_version 1.1`。否则 tool calling 的 `delta.tool_calls.arguments` 增量会被攒成一坨、一次性吐出来，流式就白做了。
 18. **`usage` 要透传**：非流式响应带 `usage`；SSE 要在最后一个 chunk 里带 `usage`（本文代码在 `finish_reason` 那一帧带上，再发 `[DONE]`）。客户端统计全是 0 时，先查网关/中转有没有把 `usage` 字段原样透传（部分客户端还要 `stream_options: {"include_usage": true}` 才显示）。
 19. **生图（`hy-image-v3.5-preview`）三件事**：① SDK 默认请求超时 15s，而生图要 15–20s → `tcb.init` 要设 `timeout`（本文代码 `REQUEST_TIMEOUT_MS = 180000`），否则大量 `request timeout`；② 返回图片 URL 在 `choices[0].delta.image.url`（有效期 12 小时），不是 `data[0].url`（`data[0].url` 是旧结构，代码里两种都兼容）；③ 这个模型有 RPM 限流，短时间连续请求会秒回 429（`429001: The request exceeds the rate limit on dimension: rpm`）；连续触发后冷却不止 1 分钟（实测等 2–3 分钟才恢复），客户端适合串行 + 退避重试（网关已把 429 翻成中文提示）。修复后实测成功约 10 秒，返回 COS 直链（有效期 12 小时）。
+20. **长会话别把最新消息截掉**：`messages` 可能到 200+ 条（agent 的 tool 循环：118 条 assistant + 141 条 tool）。只保留前 60 条 + 单条 4000 字符，会让模型只看到开场、看不到最新的提问和工具结果，现象就是「不分上下文」。正确做法：system + 首条 user 必留，其余从最新往回按字符预算装（本文代码 800K 字符 / 300 条，单条不另截断），`developer` 角色当 `system` 处理。
 
 ---
 
@@ -605,7 +608,7 @@ z.close()
 
 | 模型 | 类型 | 说明 |
 | --- | --- | --- |
-| `deepseek-v4.1-flash` | 文本 | 默认 |
+| `deepseek-v4.1-flash` | 文本 | 默认；1M token 上下文（DeepSeek-V4.1-Flash-1214） |
 | `hy4-flash` / `hy4` / `hy4-preview` | 文本 | 混元 |
 | `hy-image-v3.5-preview` | 生图 | 走 `/v1/images/generations` |
 
