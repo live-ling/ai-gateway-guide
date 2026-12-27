@@ -1,5 +1,17 @@
 # 小程序成长计划 AI 额度 → OpenAI 兼容网关（实现指南）
 
+> **⚠️ 敏感点：上下文限制（先看这一条再决定要不要用）**
+>
+> 模型本身是 1M token 上下文（`deepseek-v4.1-flash` = DeepSeek-V4.1-Flash-1214），但**本网关默认按估算 `MAX_INPUT_TOKENS = 512000` token 截断**（实测的「残血稳妥档」），并不是把 1M 全量送进去：
+>
+> - 估算规则：中文 ≈ 1 token/字，英文/代码 ≈ 0.3 token/字符；`tools` 定义的 token 先从预算里扣
+> - 另有硬上限：`MAX_TOTAL_CHARS = 4500000` 字符、最多 1000 条消息；请求体实测约 6MB 可过、8MB 被 HTTP 406 拒；云函数超时 900s（SCF 上限）
+> - 裁剪顺序：system 全部保留 + 首条 user 必留，其余从最新往回装；超预算时丢弃的是较早的中间消息（不是只取前 N 条）
+> - 实例：600K token 的会话会被裁到约 510K，首条任务仍保留、回答正确；实测 85 万 token 一次约 15.5s、512K 连续两次 10.4s / 51.7s
+> - 想用更长上下文：自行调大 `MAX_INPUT_TOKENS`（改一个常量即可），但越长越接近超时与请求体上限，自己权衡
+>
+> **长 agent 会话、整仓库读入、多轮工具循环动辄几十万 token，先评估截断会不会丢掉关键消息，再决定要不要上这套网关。**
+
 > 写给要复刻这套方案的人 / Agent：先看第 1 节准备资源，再按第 4 节一步步做。
 > 文中 `<envId>`、`<默认网关域名>`、`<你的域名>`、`<CLOUDBASE_APIKEY>`、`<PROXY_API_KEY>` 都是占位符，执行时替换成真实值。
 >
@@ -189,6 +201,7 @@ tcb <cmd> --help                 # 参数拿不准先看 help
 | Base URL | `https://<默认网关域名>/api/v1`（例：`https://<envId>-<随机>.ap-shanghai.app.tcloudbase.com/api/v1`；默认网关域名 = 4.5 建路由返回的 `accessUrl` 的 host） |
 | API Key | `<PROXY_API_KEY>`（或小程序用户 JWT） |
 | 模型 | `deepseek-v4.1-flash`（默认）、`hy4-flash`、`hy4`、`hy4-preview`；生图 `hy-image-v3.5-preview` |
+| 上下文 | 模型上限 1M token；本网关默认按估算 `MAX_INPUT_TOKENS = 512000` token 截断（残血稳妥档，详见开头提示与 4.4） |
 
 端点：
 
