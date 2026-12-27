@@ -238,6 +238,9 @@ function explainError(err) {
   if (/expired|过期|unauthor|401/i.test(msg)) {
     return '小程序用户凭证已失效：请打开一次小程序（我的 → 接口设置 → AI 访问凭证）刷新后再试。原始信息：' + msg;
   }
+  if (/status code 429|429001|rate limit|限流/i.test(msg)) {
+    return '上游模型限流了（429 RPM）：请求太频繁，请降低频率、等 2–3 分钟再试。原始信息：' + msg;
+  }
   if (msg.indexOf('access token') >= 0 || msg.indexOf('用户身份') >= 0) {
     return '缺少小程序用户身份：请从小程序发起调用，或在请求里带上小程序用户凭证。';
   }
