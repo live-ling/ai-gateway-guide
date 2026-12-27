@@ -235,20 +235,21 @@ tcb <cmd> --help                 # 参数拿不准先看 help
 
 ## 4. 实现步骤
 
-### 4.0 目录
+### 4.0 目录（本仓库已带可直接用的代码）
+
+本仓库附带以下已脱敏文件，直接拷走即可：
 
 ```
 cloudfunctions/
-  getUserToken/     # Event 云函数：发放 + 存用户凭证
+  getUserToken/          # Event 云函数：发放 + 存用户凭证
     index.js  package.json
-  aiProxyHttp/      # HTTP 云函数：OpenAI 网关（SSE + tool calling）
+  aiProxyHttp/           # HTTP 云函数：OpenAI 网关（SSE + tool calling）
     index.js  package.json  scf_bootstrap
 miniprogram/
-  app.js
-  utils/user-token.js
+  utils/user-token.js    # 小程序端：取/缓存用户凭证（app.js 片段见 4.6）
 ```
 
-数据库集合：`ai_gateway_token`（文档 `current`）
+部署前给两个云函数各补 `node_modules/`（见第 5 节、第 7 节坑 1），并按 4.6 把 `app.js` 的几行加上。数据库集合：`ai_gateway_token`（文档 `current`）。
 
 ### 4.1 云开发初始化（小程序端）
 

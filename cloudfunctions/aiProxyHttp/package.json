@@ -1,0 +1,11 @@
+{
+  "name": "ai-proxy-http",
+  "version": "1.0.0",
+  "description": "OpenAI 通用格式的 AI 网关（支持 SSE 流式）",
+  "main": "index.js",
+  "dependencies": {
+    "@cloudbase/node-sdk": "^3.16.0"
+  },
+  "author": "",
+  "license": "ISC"
+}

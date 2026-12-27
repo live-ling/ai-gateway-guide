@@ -1,0 +1,11 @@
+{
+  "name": "get-user-token",
+  "version": "1.0.0",
+  "description": "向小程序来源发放 CloudBase 用户 access token（用于转发给外部服务以使用成长计划额度）",
+  "main": "index.js",
+  "dependencies": {
+    "wx-server-sdk": "^4.0.3"
+  },
+  "author": "",
+  "license": "ISC"
+}
