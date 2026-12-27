@@ -584,6 +584,10 @@ z.close()
 13. **默认网关域名直接用，别花时间买域名**：`createRoute` 不传 `domain` 就挂默认网关域名（`*.{region}.app.tcloudbase.com`）；默认域名不支持网关安全防护（安全规则），鉴权放函数里（本来就在函数里）。
 14. **开发者工具自动化要开服务端口**：`security.enableServicePort` 在 `ls_*.json` 和 `localstorage_*.json` 两个文件里都要改，否则 IDE 启动会写回 `false`；`cli.bat auto --auto-port 9420` 之前 IDE 必须已登录。
 15. **`tcb routes add` 必须给 `domain`**：用默认域名时填默认网关域名串（4.5 返回的 `accessUrl` 的 host），或直接 `tcb fn deploy --httpFn --path /api` 自动建，或走 MCP `createRoute` 不传 domain。
+16. **凭证刷新做成「客户端无感」**：24h 过期不该丢给客户端处理。网关每次调用前先做 JWT 过期预检（本文代码的 `readJwtExpiry`），过期或上游报凭证错误时自动重试一次；客户端只填固定的服务 Key，不感知换凭证。
+17. **SSE 一定要关中间层缓冲**：响应头带 `X-Accel-Buffering: no`（本文代码已带）、`Cache-Control: no-cache`；前面若有 Nginx，再加 `proxy_buffering off; proxy_cache off; gzip off; proxy_http_version 1.1`。否则 tool calling 的 `delta.tool_calls.arguments` 增量会被攒成一坨、一次性吐出来，流式就白做了。
+18. **`usage` 要透传**：非流式响应带 `usage`；SSE 要在最后一个 chunk 里带 `usage`（本文代码在 `finish_reason` 那一帧带上，再发 `[DONE]`）。客户端统计全是 0 时，先查网关/中转有没有把 `usage` 字段原样透传（部分客户端还要 `stream_options: {"include_usage": true}` 才显示）。
+19. **生图（`hy-image-v3.5-preview`）三件事**：① SDK 默认请求超时 15s，而生图要 15–20s → `tcb.init` 要设 `timeout`（本文代码 `REQUEST_TIMEOUT_MS = 180000`），否则大量 `request timeout`；② 返回图片 URL 在 `choices[0].delta.image.url`（有效期 12 小时），不是 `data[0].url`（`data[0].url` 是旧结构，代码里两种都兼容）；③ 这个模型有 RPM 限流，短时间连续请求会秒回 429（`429001: The request exceeds the rate limit on dimension: rpm`），隔一分钟再试。
 
 ---
 

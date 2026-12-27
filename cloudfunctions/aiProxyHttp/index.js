@@ -40,6 +40,8 @@ const ADMIN_IMAGE_GROUPS = [IMAGE_GROUP];
 const MAX_PROMPT_LENGTH = 4000;
 const MAX_TOOL_RESULT_LENGTH = 20000;
 const MAX_MESSAGES = 60;
+// 生图耗时约 15s+；SDK 默认请求超时 15s（会直接报 request timeout），这里调大到 180s（云函数超时 300s）
+const REQUEST_TIMEOUT_MS = 180000;
 const MODEL_CATALOG = [
   { id: 'deepseek-v4.1-flash', owned_by: 'deepseek' },
   { id: 'hy4-flash', owned_by: 'hunyuan' },
@@ -145,7 +147,7 @@ async function loadStoredToken() {
 
 // ---------- AI 客户端 ----------
 function makeApp(userToken) {
-  var opts = { env: ENV_ID };
+  var opts = { env: ENV_ID, timeout: REQUEST_TIMEOUT_MS };
   if (String(process.env.AI_IDENTITY || '') !== 'role') {
     opts.accessKey = ACCESS_KEY;
   }
@@ -440,15 +442,21 @@ async function handleImage(req, res, body, userToken) {
   var token = readUserToken(body, req, userToken);
   var app = makeApp(token);
   var groups = token ? USER_IMAGE_GROUPS : ADMIN_IMAGE_GROUPS;
+  var imageInput = {
+    model: IMAGE_MODEL,
+    messages: [{ role: 'user', content: [{ type: 'text', text: prompt.slice(0, MAX_PROMPT_LENGTH) }] }]
+  };
+  // OpenAI 客户端常带 size（如 1024x1024）；hy-image-v3.5-preview 支持 "${宽}x${高}"
+  var size = typeof body.size === 'string' ? body.size.trim() : '';
+  if (/^\d{2,4}x\d{2,4}$/.test(size)) imageInput.size = size;
   var result = null;
   var lastErr = null;
+  var usedGroup = '';
   for (var gi = 0; gi < groups.length; gi++) {
     try {
-      result = await app.ai().createImageModel(groups[gi]).generateImage({
-        model: IMAGE_MODEL,
-        messages: [{ role: 'user', content: [{ type: 'text', text: prompt.slice(0, MAX_PROMPT_LENGTH) }] }]
-      });
-      console.log('[aiProxyHttp] image ok:', JSON.stringify({ group: groups[gi], model: IMAGE_MODEL }));
+      result = await app.ai().createImageModel(groups[gi]).generateImage(imageInput);
+      usedGroup = groups[gi];
+      console.log('[aiProxyHttp] image ok:', JSON.stringify({ group: usedGroup, model: IMAGE_MODEL }));
       break;
     } catch (err) {
       lastErr = err;
@@ -459,15 +467,28 @@ async function handleImage(req, res, body, userToken) {
     sendError(res, 502, explainError(lastErr), 'api_error', 'upstream_error');
     return;
   }
-  var item = result && result.data && result.data[0];
-  if (!item || !item.url) {
-    sendError(res, 502, '图片生成失败', 'api_error', 'upstream_error');
+  // cloudbase 分组的 hy-image-v3.5-preview 返回：choices[0].delta.image.url（有效期 12 小时）；
+  // 其它分组/旧 SDK 可能仍是 data[0].url，两种都兼容
+  var url = '';
+  var revised = '';
+  var choice = result.choices && result.choices[0];
+  if (choice) {
+    if (choice.delta && choice.delta.image && choice.delta.image.url) url = String(choice.delta.image.url);
+    else if (choice.message && choice.message.image && choice.message.image.url) url = String(choice.message.image.url);
+  }
+  if (!url && result.data && result.data[0] && result.data[0].url) {
+    url = String(result.data[0].url);
+    revised = result.data[0].revised_prompt || '';
+  }
+  if (!url) {
+    console.warn('[aiProxyHttp] image no url:', JSON.stringify({ group: usedGroup, model: IMAGE_MODEL, finish: (choice && choice.finish_reason) || null }));
+    sendError(res, 502, '图片生成失败：上游没有返回图片地址', 'api_error', 'upstream_error');
     return;
   }
   sendJson(res, 200, {
     created: Math.floor(Date.now() / 1000),
     model: IMAGE_MODEL,
-    data: [{ url: item.url, revised_prompt: item.revised_prompt || '' }]
+    data: [{ url: url, revised_prompt: revised }]
   });
 }
 
